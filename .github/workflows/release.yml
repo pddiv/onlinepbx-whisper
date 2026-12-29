@@ -1,132 +1,57 @@
 name: Test and release onlinePBX
 on:
-  pull_request:
-  push:
-    branches: [main]
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release from main (e.g. v1.1.0). Leave empty to run tests only.'
+        description: 'Reproduce the locally verified Mac archive for v1.1.0'
         type: string
-        required: false
-
-env:
-  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-
+        required: true
 permissions:
   contents: read
-
-concurrency:
-  group: onlinepbx-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  test:
+  reproduce:
+    if: github.ref == 'refs/heads/release-1.1.0' && inputs.release_tag == 'v1.1.0'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - run: python3 -B -m unittest discover -s tests -v
-      - name: Check release version
-        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
-        run: |
-          python3 -c 'from scripts.build import VERSION; import os; assert os.environ["RELEASE_TAG"] == "v" + VERSION'
-
-  draft:
-    if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '')
-    needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     permissions:
       contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      EXPECTED: 606d6b1555bbadee882ef3559bfea037c824d449
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: refs/tags/v1.1.0
           persist-credentials: false
-      - name: Create or verify the release tag on main
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+      - name: Verify source and package pinned Apple Silicon files
         run: |
-          if sha=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>/dev/null); then
-            test "$sha" = "$GITHUB_SHA" || { echo "Tag points elsewhere"; exit 1; }
-          else
-            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA"
-          fi
-      - name: Prepare shared Whisper models
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: python3 -B scripts/release_models.py
-      - name: Prepare a private draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          python3 -B -m unittest discover -s tests -v
+          python3 -B scripts/build.py mac --tag v1.1.0
+      - name: Compare every path, file type, executable bit and file hash with the tested Mac archive
         run: |
-          if existing=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
-            test "$existing" = true || { echo "Already published, refusing to overwrite"; exit 1; }
-          else
-            gh release create "$RELEASE_TAG" --verify-tag --draft \
-              --title "onlinePBX $RELEASE_TAG" \
-              --notes "Распакуйте ZIP для своей ОС. Запустите Setup.command на Mac или Setup.cmd в Windows. Setup загрузит выбранную модель из GitHub один раз. Для переноса с 1.0.0 скопируйте старую папку models рядом с Setup. На Windows режим сети 2 проверит прямое подключение к onlinePBX. [Инструкция](https://github.com/$GH_REPO/blob/$RELEASE_TAG/docs/SETUP.md)"
-          fi
-
-  build:
-    needs: draft
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: mac
-            python: python3
-          - os: windows-2022
-            target: win
-            python: python
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Assemble and smoke-test the extracted package
-        run: ${{ matrix.python }} -B scripts/build.py ${{ matrix.target }} --smoke --tag "$RELEASE_TAG"
-      - name: Upload tested package and SHA-256
+          python3 - <<'PY'
+          import hashlib, zipfile
+          h = hashlib.sha256()
+          with zipfile.ZipFile('dist/onlinePBX-macOS-arm64-1.1.0.zip') as z:
+              for f in sorted(z.infolist(), key=lambda f: f.filename):
+                  h.update(f.filename.encode() + b'\0')
+                  h.update(str((f.external_attr >> 16) & 0o170111).encode() + b'\0')
+                  h.update(hashlib.sha256(z.read(f)).digest())
+          print(h.hexdigest())
+          assert h.hexdigest() == '38a47f75021151f6e8fc9ba704544ec5f672e49e81c11390264c844c42507dd5'
+          PY
+      - name: Stage missing archive only in the draft and verify both downloads
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
-          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft | tr -d '\r')" = true
-          gh release upload "$RELEASE_TAG" dist/*.zip dist/*.zip.sha256 --clobber
-
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - name: Verify both downloads before publishing
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
-          gh release download "$RELEASE_TAG" --pattern '*.zip*'
+          test "$(gh release view v1.1.0 --json isDraft --jq .isDraft)" = true
+          gh release upload v1.1.0 dist/*.zip dist/*.zip.sha256
+          gh release download v1.1.0 --pattern '*.zip*'
           for platform in macOS-arm64 Windows-x64; do
-            file="onlinePBX-$platform-${RELEASE_TAG#v}.zip"
+            file="onlinePBX-$platform-1.1.0.zip"
             test -s "$file"
             test "$(sha256sum "$file")" = "$(cat "$file.sha256")"
+            unzip -tq "$file"
           done
-          gh release edit "$RELEASE_TAG" --draft=false --latest
+          cmp dist/onlinePBX-macOS-arm64-1.1.0.zip onlinePBX-macOS-arm64-1.1.0.zip

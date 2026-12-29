@@ -24,27 +24,27 @@ class CacheTests(unittest.TestCase):
         self.old.mkdir()
         self.payload = b'test-model'
         self.filename = 'test.bin'
-        self.target = self.cache / self.filename
+        self.target = self.cache / 'small' / self.filename
         lock = self.filename, len(self.payload), hashlib.sha256(self.payload).hexdigest()
-        patcher = patch.dict(w.MODELS, small=lock)
+        patcher = patch.dict(w.MODELS, small=(lock,))
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def get(self):
-        return w.ensure('small', self.cache, self.old)
+        return w.ensure('small', self.cache, self.old) / self.filename
 
     def test_download_once(self):
         with patch.object(w, 'open_release', return_value=io.BytesIO(self.payload)) as read:
             self.assertEqual(self.get(), self.target)
             self.assertEqual(self.get().read_bytes(), self.payload)
-            read.assert_called_once_with(self.filename)
-            self.assertEqual(list(self.cache.iterdir()), [self.target])
+            read.assert_called_once_with('small-'+self.filename)
+            self.assertEqual(list(self.target.parent.iterdir()), [self.target])
 
     def test_import_old_without_network(self):
-        (self.old / self.filename).write_bytes(self.payload)
+        (self.old / ('small-'+self.filename)).write_bytes(self.payload)
         with patch.object(w,'open_release') as read:
             self.assertEqual(self.get().read_bytes(), self.payload)
-            self.assertTrue((self.old / self.filename).exists())
+            self.assertTrue((self.old / ('small-'+self.filename)).exists())
             read.assert_not_called()
 
     def test_truncated_tampered_and_oversized(self):
@@ -52,16 +52,35 @@ class CacheTests(unittest.TestCase):
             with patch.object(w,'open_release',return_value=io.BytesIO(data)):
                 with self.assertRaises(w.ModelError):
                     self.get()
-                self.assertEqual(list(self.cache.iterdir()), [])
+                self.assertEqual(list(self.target.parent.iterdir()), [])
 
     def test_replace_bad_cache_and_reject_foreign_redirect(self):
-        self.cache.mkdir()
+        self.target.parent.mkdir(parents=True)
         self.target.write_bytes(b'bad')
         with patch.object(w,'open_release',return_value=io.BytesIO(self.payload)):
             self.assertEqual(self.get().read_bytes(),self.payload)
         for url in ('https://example.com', 'http://github.com','https://github.com@example.com'):
             with self.assertRaises(w.ModelError):
                 w.GitHubRedirect().redirect_request(None,None,302,None,None,url)
+
+
+    def test_split_and_validate(self):
+        chunks = [self.payload[i:i+4] for i in range(0,len(self.payload),4)]
+        with patch.object(w,'PART',4), patch.object(w,'open_release',side_effect=map(io.BytesIO,chunks)) as read:
+            self.assertEqual(self.get().read_bytes(),self.payload)
+            self.assertEqual([c.args[0] for c in read.call_args_list],
+                             ['small-test.bin.part1','small-test.bin.part2','small-test.bin.part3'])
+            self.assertTrue(w.present('small',self.cache,verify=True))
+
+    def test_old_models_and_repetitions(self):
+        with patch.object(p,'CONFIG') as config:
+            config.read_text.return_value='{"model":"turbo"}'
+            self.assertEqual(p.selection(),w.DEFAULT)
+            config.read_text.return_value='{"model":"large-v3"}'
+            self.assertEqual(p.selection(),'large-v3')
+        p.check_repetition(['Да.']*8 + ['Хорошо, спасибо.']*2)
+        with self.assertRaisesRegex(p.Problem,'повторы'):
+            p.check_repetition(['Звонок в дверь!']*12)
 
 
 class RoutingTests(unittest.TestCase):

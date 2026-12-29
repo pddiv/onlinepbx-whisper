@@ -1,6 +1,5 @@
 """Use the unpacked Python and wheels, without accessing an account or real calls."""
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -21,20 +20,38 @@ if sys.platform == 'win32':
         s.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_UNICAST_IF', 31), struct.pack('!I', 1))
         s.bind(('127.0.0.1', 0))
     print('Windows IPv4 interface binding OK')
-assert not list(root.rglob('*.bin'))
-for name,(filename,size,digest) in pbx.MODELS.items():
+import io
+import wave
+import onnxruntime
+onnxruntime.disable_telemetry_events()
+from faster_whisper.vad import get_speech_timestamps
+
+assert not list(root.rglob('model.bin'))
+assert not list(root.rglob('*rnnt*.onnx'))
+tone = (numpy.sin(numpy.arange(32000) * 2 * numpy.pi * 450 / 16000) * 0.2).astype('float32')
+assert not get_speech_timestamps(tone)
+for name in pbx.MODELS:
     pbx.choose(name)
-    assert not pbx.MODEL_FILE.exists()
-    local = Path(sys.argv[2]) / filename
-    if local.is_file():
-        (root/'models').mkdir(exist_ok=True)
-        shutil.copyfile(local, root/'models'/filename)
+    assert not pbx.status()['model_present']
     pbx.ensure_model(progress=True)
     pbx.checkmodel()
-    pbx.ensure_model()
     pbx.model.cache_clear()
-    pbx.model()
-    print('Loaded', name)
+    engine = pbx.model(name)
+    if name == 'large-v3':
+        # Run a real encoder/decoder pass independently of the speech gate.
+        list(engine.transcribe(tone, language='ru', beam_size=1, temperature=0.0)[0])
+    else:
+        assert isinstance(engine.recognize(tone,language='ru'),str)
+    assert not list(pbx.speech(tone))
+    print('Loaded and tested', name)
+    del engine
+    pbx.model.cache_clear()
+pbx.choose(pbx.selection())
+buf=io.BytesIO()
+with wave.open(buf,'wb') as f:
+    f.setparams((1,2,16000,0,'NONE',''))
+    f.writeframes((tone*32767).astype('<i2').tobytes())
+assert 'Разборчивой речи' in pbx.local_audio(buf.getvalue())['error']
 spec = pbx.prepare()
 req = [
     {'id':1, 'jsonrpc':'2.0', 'method':'initialize','params':{'protocolVersion':'2025-06-18'}},

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release from main (e.g. v1.1.0). Leave empty to run tests only.'
+        description: 'Release from main (e.g. v1.2.0). Leave empty to run tests only.'
         type: string
         required: false
 
@@ -41,7 +41,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '')
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -59,7 +59,7 @@ jobs:
           else
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA"
           fi
-      - name: Prepare shared Whisper models
+      - name: Prepare shared speech models
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -74,7 +74,7 @@ jobs:
           else
             gh release create "$RELEASE_TAG" --verify-tag --draft \
               --title "onlinePBX $RELEASE_TAG" \
-              --notes "Распакуйте ZIP для своей ОС. Запустите Setup.command на Mac или Setup.cmd в Windows. Setup загрузит выбранную модель из GitHub один раз. Для переноса с 1.0.0 скопируйте старую папку models рядом с Setup. На Windows режим сети 2 проверит прямое подключение к onlinePBX. [Инструкция](https://github.com/$GH_REPO/blob/$RELEASE_TAG/docs/SETUP.md)"
+              --notes "Распакуйте ZIP для своей ОС. Запустите Setup.command на Mac или Setup.cmd в Windows. Setup загрузит выбранную модель из GitHub один раз. Для русских звонков выберите GigaAM Multilingual v2 (804 МБ), для повторной проверки доступна Faster-whisper Large V3 (3,09 ГБ). Фильтр речи Silero VAD включён. На Mac требуется macOS 14+ и Apple Silicon. Старые модели Q5 несовместимы. На Windows режим сети 2 проверит прямое подключение к onlinePBX. [Инструкция](https://github.com/$GH_REPO/blob/$RELEASE_TAG/docs/SETUP.md)"
           fi
 
   build:

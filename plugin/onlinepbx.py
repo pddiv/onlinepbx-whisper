@@ -34,16 +34,17 @@ def selection():
         name=json.loads(CONFIG.read_text('utf-8'))['model']
         if name in MODELS:return name
     except (ValueError,OSError,KeyError,TypeError):pass
-    return 'turbo' if sys.platform=='darwin' else 'small'
+    return whisper_files.DEFAULT
+
 def choose(name):
-    global MODEL_FILE,MODEL_SHA,MODEL_NAME
+    global MODEL_NAME
+    if name not in MODELS:
+        raise ValueError('Unknown model')
     MODEL_NAME=name
-    file,_,MODEL_SHA=MODELS[name]
-    MODEL_FILE=CACHE/file
+
 choose(selection())
-GPU=False
 MAX_AUDIO = 48*1024**2
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 class Problem(Exception): pass
 
 def domain_name(s):
@@ -209,16 +210,52 @@ def ensure_model(progress=False):
         raise Problem(str(exc)) from None
 
 def checkmodel():
-    if not whisper_files.valid(MODEL_FILE, MODELS[MODEL_NAME][1], MODEL_SHA):
+    if not whisper_files.present(MODEL_NAME,CACHE,verify=True):
         raise Problem('Модель отсутствует или повреждена. Повторите Setup.')
 
-@functools.cache
-def model():
-    import pywhispercpp.model as pw
-    checkmodel()
-    return pw.Model(str(MODEL_FILE),language='ru',n_threads=min(6,max(1,(os.cpu_count() or 4)-1)),
-        no_context=True,print_realtime=False,print_progress=False,print_timestamps=False,
-        redirect_whispercpp_logs_to=None,context_params={'use_gpu':GPU})
+@functools.lru_cache(maxsize=1)
+def model(name):
+    if not whisper_files.present(name,CACHE,verify=True):
+        raise Problem('Модель отсутствует или повреждена. Повторите Setup.')
+    os.environ['HF_HUB_OFFLINE']='1'
+    os.environ['HF_HUB_DISABLE_TELEMETRY']='1'
+    import onnxruntime as rt
+    rt.disable_telemetry_events()
+    threads=min(6,max(1,(os.cpu_count() or 4)-1))
+    if name=='large-v3':
+        from faster_whisper import WhisperModel
+        return WhisperModel(str(CACHE/name),device='cpu',compute_type='int8',
+                            cpu_threads=threads,local_files_only=True)
+    import onnx_asr
+    options=rt.SessionOptions()
+    options.intra_op_num_threads=threads
+    return onnx_asr.load_model(name+'-e2e-rnnt',path=CACHE/name,quantization='int8',
+                               sess_options=options,providers=['CPUExecutionProvider'])
+
+def speech(signal):
+    recognizer=model(MODEL_NAME)
+    if MODEL_NAME=='large-v3':
+        segments,info=recognizer.transcribe(signal,language='ru',vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=500,speech_pad_ms=250,max_speech_duration_s=24),
+            condition_on_previous_text=False,beam_size=5,temperature=0.0)
+        if info.duration_after_vad:
+            for seg in segments:
+                yield seg.start,seg.text
+    else:
+        from faster_whisper.vad import get_speech_timestamps
+        for row in get_speech_timestamps(signal,min_silence_duration_ms=240,
+                                          speech_pad_ms=250,max_speech_duration_s=24):
+            a,b=row['start'],row['end']
+            yield a/16000,recognizer.recognize(signal[a:b],language='ru')
+
+def check_repetition(texts):
+    # Do not grade a transcript dominated by an ASR loop. Keep ordinary brief replies.
+    words=re.findall(r'\w+', ' '.join(texts).casefold())
+    for length in range(2,11):
+        for end in range(6*length,len(words)+1):
+            if words[end-length:end]==words[end-length*2:end-length] and (
+                    words[end-length:end]*6==words[end-6*length:end] and len(set(words[end-length:end]))>1):
+                raise Problem('Обнаружены циклические повторы. Сверьте запись или выберите другую модель в Setup.')
 
 def transcribe(data):
     import miniaudio as ma
@@ -239,48 +276,41 @@ def transcribe(data):
     for j in range(n):
         signal=np.ascontiguousarray(samples[:,j])
         if not len(signal) or float(np.max(np.abs(signal)))<0.001:continue
-        # Remove long silent ends on a stereo track while preserving the common timeline.
-        activity=np.flatnonzero(np.max(np.abs(signal[:len(signal)//1600*1600].reshape(-1,1600)),axis=1)>0.002)
-        start=max(0,int(activity[0])-5)*1600 if len(activity) else 0
-        stop=(int(activity[-1])+7)*1600 if len(activity) else len(signal)
-        for seg in model().transcribe(signal[start:stop]):
-            value=seg.text.strip()
+        track=[]
+        for start,text in speech(signal):
+            value=text.strip()
             if value:
-                segments.append(((int(seg.t0)+start//160)//100,'AB'[j] if n==2 else '?',value))
+                track.append(value)
+                segments.append((int(start),'AB'[j] if n==2 else '?',value))
+        check_repetition(track)
     if not segments:raise Problem('Разборчивой речи не обнаружено.')
     segments.sort(key=lambda x:x[0])
     return {'channels':n,'duration_seconds':round(info.duration,1),
         'text':'\n'.join(f'[{s//60:02d}:{s%60:02d} {speaker}] {value}' for s,speaker,value in segments)}
 
-_metal_ok=sys.platform=='darwin'
 def local_audio(data):
-    global _metal_ok
-    # Isolate native decoders and Metal. Neither a filename nor the audio is sent over MCP.
-    for backend in (['metal','cpu'] if _metal_ok else ['cpu']):
-        try:
-            r=subprocess.run([sys.executable,'-I','-B','-X','utf8',str(ROOT/'onlinepbx.py'),'worker',MODEL_NAME,backend],input=data,
-                             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=1800,cwd=ROOT)
-            if r.returncode==0:
-                return json.loads(r.stdout)
-        except (ValueError,subprocess.TimeoutExpired,OSError):pass
-        if backend=='metal':_metal_ok=False
-    raise Problem('Ошибка локального Whisper. Проверьте модель и свободную память через Setup.')
+    # Keep the native libraries and individual calls isolated from the MCP process.
+    try:
+        r=subprocess.run([sys.executable,'-I','-B','-X','utf8',str(ROOT/'onlinepbx.py'),'worker',MODEL_NAME],
+                         input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=1800,cwd=ROOT)
+        if r.returncode==0:
+            return json.loads(r.stdout)
+    except (ValueError,subprocess.TimeoutExpired,OSError):pass
+    raise Problem('Ошибка распознавания. Проверьте модель, свободную память и установку через Setup.')
 
-def worker(name,backend):
-    global GPU
+def worker(name):
     choose(name)
-    GPU=backend=='metal'
     fd=os.dup(1)
     os.dup2(2,1)
     try:
         result=transcribe(sys.stdin.buffer.read(MAX_AUDIO+1))
-        result.update(backend=backend,model=name)
+        result.update(backend='cpu-int8',model=name)
     except Problem as e:result={'error':str(e)}
     with os.fdopen(fd,'wb') as wire:wire.write(json.dumps(result,ensure_ascii=False).encode())
 
 def recognize(d,uid):
     try:
-        if not MODEL_FILE.is_file():
+        if not whisper_files.present(MODEL_NAME,CACHE):
             ensure_model()
         return local_audio(client(d).audio(uid))
     except Problem as e:return {'error':str(e)}
@@ -316,7 +346,7 @@ def transcripts(uuids,offset=0,wait_seconds=15):
 def status():
     try:d=domain()
     except Problem:d=None
-    return dict(version=VERSION,network=NETWORK,domain=d,configured=bool(d),model=MODEL_FILE.name,model_present=MODEL_FILE.is_file(),
+    return dict(version=VERSION,network=NETWORK,domain=d,configured=bool(d),model=MODEL_NAME,model_present=whisper_files.present(MODEL_NAME,CACHE),vad='silero',backend='cpu-int8',
                 local_time=dt.datetime.now().astimezone().isoformat(timespec='seconds'),default_prompt=prompt(),
                 notice='Настройки не подтверждают доступ к АТС. Для проверки запросите историю.')
 
@@ -384,7 +414,7 @@ def prepare():
         'plugins':[{'name':'onlinepbx','source':{'source':'local','path':'./plugins/onlinepbx'},
         'policy':{'installation':'AVAILABLE','authentication':'ON_INSTALL'},'category':'Productivity'}]})
     writejson(PLUGIN/'.codex-plugin'/'plugin.json',{'name':'onlinepbx','version':VERSION,
-        'description':'Звонки отдела продаж из onlinePBX с локальным Whisper.',
+        'description':'Звонки отдела продаж из onlinePBX с локальным распознаванием речи.',
         'skills':'./skills/','requires_local_executor':True,'mcpServers':'./.mcp.json',
         'interface':{'displayName':'onlinePBX','shortDescription':'Разбор звонков в чате','category':'Productivity',
            'defaultPrompt':['Разбери последние три звонка за вчера и предложи следующий шаг по каждому.']}})
@@ -434,7 +464,7 @@ def configure_network():
 
 def setup():
     if not sys.stdin.isatty():raise Problem('Для безопасного ввода ключа откройте Setup в терминале.')
-    print('\nonlinePBX · локальная транскрибация Whisper · '+VERSION)
+    print('\nonlinePBX · локальная транскрибация · '+VERSION)
     print('Аудио распознаётся здесь. При запросе в ChatGPT передаются текст и служебные данные.')
     print('API-ключ вводится только в этом окне. Плагин хранит его в системном хранилище.')
     try:old=domain()
@@ -442,9 +472,9 @@ def setup():
     print('Домен должен выглядеть как company.onpbx.ru. Enter без домена пропускает подключение.')
     d=input('Домен АТС ['+old+']: ').strip().lower() or old
     if d: domain_name(d)
-    s=input('Модель: 1 — Large V3 Turbo, 2 — Small ['+MODEL_NAME+']: ').strip()
+    s=input('Модель: 1 — GigaAM Multilingual v2 (804 МБ), 2 — Faster-whisper Large V3 (3,09 ГБ) ['+MODEL_NAME+']: ').strip()
     if s not in ('','1','2'): raise Problem('Введите 1 или 2.')
-    choose({'1':'turbo','2':'small','':MODEL_NAME}[s])
+    choose({'1':whisper_files.DEFAULT,'2':'large-v3','':MODEL_NAME}[s])
     if d:
         configure_network()
     ensure_model(progress=True)
@@ -471,7 +501,7 @@ def setup():
 
 def local_compare():
     print('Сравнение на вашем MP3 или WAV. В ChatGPT ничего не отправляется.')
-    print('Для быстрой проверки лучше выбрать фрагмент длительностью 1–3 минуты.')
+    print('Compare загрузит обе модели, всего до 3,9 ГБ. Для одной модели используйте Setup.')
     raw=sys.argv[2] if len(sys.argv)>2 else input('Вставьте путь или перетащите запись в окно и нажмите Enter: ').strip()
     path=Path(raw.strip('"').strip("'")).expanduser()
     if not path.is_file() and sys.platform=='darwin':
@@ -483,7 +513,7 @@ def local_compare():
     for name in MODELS:
         choose(name)
         ensure_model(progress=True)
-        print('\nРаспознавание:',MODEL_FILE.name,flush=True)
+        print('\nРаспознавание:',MODEL_NAME,flush=True)
         t=time.monotonic()
         result=local_audio(data)
         if 'error' in result:print(result['error']);continue
@@ -495,7 +525,7 @@ def local_compare():
 def main():
     cmd=sys.argv[1] if len(sys.argv)>1 else 'serve'
     if cmd=='serve':serve()
-    elif cmd=='worker':worker(*sys.argv[2:4])
+    elif cmd=='worker':worker(sys.argv[2])
     elif cmd=='setup':setup()
     elif cmd=='prepare':prepare()
     elif cmd=='register':register()

@@ -1,0 +1,103 @@
+name: Test and release onlinePBX
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onlinepbx-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tests -v
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python3 -c 'from scripts.build import VERSION; import os; assert os.environ["GITHUB_REF_NAME"] == "v" + VERSION'
+
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Prepare a private draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if existing=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
+            test "$existing" = true || { echo "Already published, refusing to overwrite"; exit 1; }
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+              --title "onlinePBX $GITHUB_REF_NAME" \
+              --notes "Распакуйте ZIP для своей ОС. Запустите Setup.command на Mac или Setup.cmd в Windows. Обе модели Whisper уже в архиве. [Инструкция](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/docs/SETUP.md)"
+          fi
+
+  build:
+    needs: draft
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: mac
+            python: python3
+          - os: windows-2022
+            target: win
+            python: python
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Assemble and smoke-test the extracted package
+        run: ${{ matrix.python }} -B scripts/build.py ${{ matrix.target }} --smoke --tag "$GITHUB_REF_NAME"
+      - name: Upload tested package and SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft | tr -d '\r')" = true
+          gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/*.zip.sha256 --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Verify both downloads before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          gh release download "$GITHUB_REF_NAME" --pattern '*.zip*'
+          for platform in macOS-arm64 Windows-x64; do
+            file="onlinePBX-$platform-${GITHUB_REF_NAME#v}.zip"
+            test -s "$file"
+            test "$(sha256sum "$file")" = "$(cat "$file.sha256")"
+          done
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

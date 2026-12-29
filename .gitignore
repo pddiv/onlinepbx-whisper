@@ -1,0 +1,17 @@
+.DS_Store
+*.py[cod]
+__pycache__/
+.env*
+*.key
+*.mp3
+*.wav
+*.aiff
+*.bin
+*.zip
+*.whl
+settings.json
+dist/
+build/
+.cache/
+.venv/
+marketplace/

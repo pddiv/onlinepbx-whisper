@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 META = {}
 for stmt in ast.parse((ROOT / 'plugin/onlinepbx.py').read_text('utf-8')).body:
     if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name):
-        if stmt.targets[0].id in ('MODELS', 'VERSION'):
+        if stmt.targets[0].id == 'VERSION':
             META[stmt.targets[0].id] = ast.literal_eval(stmt.value)
 
 VERSION = META['VERSION']
@@ -117,11 +117,7 @@ def package(target, cache, dest):
         wheels.append(filename)
     if len(wheels) != (17 if target == 'mac' else 19):
         raise ValueError('Check wheel lock')
-    (stage / 'models').mkdir()
-    for filename, digest in META['MODELS'].values():
-        path = download(cache, filename, MODEL + filename, digest)
-        shutil.copyfile(path, stage / 'models' / filename)
-    for file in ('onlinepbx.py', 'SKILL.md', 'prompt.txt'):
+    for file in ('onlinepbx.py', 'pbx_network.py', 'whisper_files.py', 'SKILL.md', 'prompt.txt'):
         shutil.copyfile(ROOT / 'plugin' / file, stage / file)
     for action in ('Setup', 'Compare'):
         filename = action + ('.command' if target == 'mac' else '.cmd')
@@ -155,7 +151,8 @@ def build(args):
                 python = root / ('python/bin/python3.12' if args.target == 'mac' else 'python/python.exe')
                 python.chmod(0o755)
                 subprocess.run([str(python), '-I', '-B', '-X', 'utf8', str(ROOT / 'tests/smoke.py'),
-                                str(root)], check=True, cwd=root, timeout=300)
+                                str(root), str(args.cache.resolve())], check=True, cwd=root, timeout=900,
+                               env={**os.environ, 'HOME':str(check), 'LOCALAPPDATA':str(check)})
         archive.with_suffix('.zip.sha256').write_bytes((sha(archive)+'  '+archive.name+'\n').encode())
         print('Verified:', archive.name, archive.stat().st_size)
 

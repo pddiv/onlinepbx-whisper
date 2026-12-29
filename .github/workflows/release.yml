@@ -5,6 +5,14 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release from main (e.g. v1.1.0). Leave empty to run tests only.'
+        type: string
+        required: false
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -23,29 +31,50 @@ jobs:
           persist-credentials: false
       - run: python3 -B -m unittest discover -s tests -v
       - name: Check release version
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         run: |
-          python3 -c 'from scripts.build import VERSION; import os; assert os.environ["GITHUB_REF_NAME"] == "v" + VERSION'
+          python3 -c 'from scripts.build import VERSION; import os; assert os.environ["RELEASE_TAG"] == "v" + VERSION'
 
   draft:
-    if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '')
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Create or verify the release tag on main
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if sha=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>/dev/null); then
+            test "$sha" = "$GITHUB_SHA" || { echo "Tag points elsewhere"; exit 1; }
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA"
+          fi
+      - name: Prepare shared Whisper models
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 -B scripts/release_models.py
       - name: Prepare a private draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if existing=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
+          if existing=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             test "$existing" = true || { echo "Already published, refusing to overwrite"; exit 1; }
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
-              --title "onlinePBX $GITHUB_REF_NAME" \
-              --notes "Распакуйте ZIP для своей ОС. Запустите Setup.command на Mac или Setup.cmd в Windows. Обе модели Whisper уже в архиве. [Инструкция](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/docs/SETUP.md)"
+            gh release create "$RELEASE_TAG" --verify-tag --draft \
+              --title "onlinePBX $RELEASE_TAG" \
+              --notes "Распакуйте ZIP для своей ОС. Запустите Setup.command на Mac или Setup.cmd в Windows. Setup загрузит выбранную модель из GitHub один раз. Для переноса с 1.0.0 скопируйте старую папку models рядом с Setup. На Windows режим сети 2 проверит прямое подключение к onlinePBX. [Инструкция](https://github.com/$GH_REPO/blob/$RELEASE_TAG/docs/SETUP.md)"
           fi
 
   build:
@@ -72,14 +101,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Assemble and smoke-test the extracted package
-        run: ${{ matrix.python }} -B scripts/build.py ${{ matrix.target }} --smoke --tag "$GITHUB_REF_NAME"
+        run: ${{ matrix.python }} -B scripts/build.py ${{ matrix.target }} --smoke --tag "$RELEASE_TAG"
       - name: Upload tested package and SHA-256
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft | tr -d '\r')" = true
-          gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/*.zip.sha256 --clobber
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft | tr -d '\r')" = true
+          gh release upload "$RELEASE_TAG" dist/*.zip dist/*.zip.sha256 --clobber
 
   publish:
     needs: build
@@ -93,11 +122,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
-          gh release download "$GITHUB_REF_NAME" --pattern '*.zip*'
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          gh release download "$RELEASE_TAG" --pattern '*.zip*'
           for platform in macOS-arm64 Windows-x64; do
-            file="onlinePBX-$platform-${GITHUB_REF_NAME#v}.zip"
+            file="onlinePBX-$platform-${RELEASE_TAG#v}.zip"
             test -s "$file"
             test "$(sha256sum "$file")" = "$(cat "$file.sha256")"
           done
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          gh release edit "$RELEASE_TAG" --draft=false --latest

@@ -81,7 +81,7 @@ class OfflineTests(unittest.TestCase):
             self.assertFalse(req.has_header('X-pbx-authentication'))
             return b'simulated media'
         with patch.object(p, 'domain',return_value=DOMAIN), patch.object(p, 'secret',return_value=session), \
-             patch.object(p, 'fetch',side_effect=fake), patch.object(p, 'local_audio',return_value={'text':'x'*19000}):
+             patch.object(p, 'fetch',side_effect=fake), patch.object(p, 'ensure_model'), patch.object(p, 'local_audio',return_value={'text':'x'*19000}):
             x = p.list_calls(START, END, extension='311', limit=1)
             self.assertEqual((len(x['calls']),x['matched'],x['malformed'],x['next_offset']),(1,2,1,1))
             self.assertNotIn('79990000000',json.dumps(x))

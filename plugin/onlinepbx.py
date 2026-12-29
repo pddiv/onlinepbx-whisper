@@ -1,22 +1,34 @@
 """Local onlinePBX adapter. No API key or audio is passed to the chat."""
 from __future__ import annotations
-import contextlib, datetime as dt, functools, getpass, hashlib, json, os, re
-import shutil, ssl, subprocess, sys, threading, time, uuid, warnings
+import contextlib, datetime as dt, functools, getpass, http.client, json, os, re
+import shutil, socket, ssl, subprocess, sys, threading, time, uuid, warnings
 from pathlib import Path
 from urllib import request, parse, error
 from concurrent.futures import ThreadPoolExecutor, wait
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT/'deps'))
+import pbx_network as network
+import whisper_files
 if os.name == 'nt':
     dlls = os.add_dll_directory(str(ROOT/'deps'))
 os.umask(0o077)
 DATA = (Path(os.environ['LOCALAPPDATA']) if os.name == 'nt' else Path.home()/'Library'/'Application Support')/'OnlinePBXLocal'
 CONFIG = DATA/'settings.json'
 SERVICE = 'onlinepbx-local-v1'
-MODELS = {
- 'small':('ggml-small-q5_1.bin','ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb'),
- 'turbo':('ggml-large-v3-turbo-q5_0.bin','394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2')}
+MODELS = whisper_files.MODELS
+CACHE = DATA/'models'
+
+def saved_network():
+    try:
+        value=json.loads(CONFIG.read_text('utf-8')).get('network','system')
+    except (ValueError, OSError, AttributeError):
+        return 'system'
+    return value if value in ('system','direct','local') else 'system'
+
+NETWORK = saved_network()
+
 def selection():
     try:
         name=json.loads(CONFIG.read_text('utf-8'))['model']
@@ -26,12 +38,12 @@ def selection():
 def choose(name):
     global MODEL_FILE,MODEL_SHA,MODEL_NAME
     MODEL_NAME=name
-    file,MODEL_SHA=MODELS[name]
-    MODEL_FILE=ROOT/'models'/file
+    file,_,MODEL_SHA=MODELS[name]
+    MODEL_FILE=CACHE/file
 choose(selection())
 GPU=False
 MAX_AUDIO = 48*1024**2
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 class Problem(Exception): pass
 
 def domain_name(s):
@@ -74,21 +86,26 @@ class NoRedirect(request.HTTPRedirectHandler):
 
 @functools.cache
 def transport():
-    import certifi
-    ctx=ssl.create_default_context()
-    ctx.load_verify_locations(cafile=certifi.where())
-    return request.build_opener(NoRedirect(),request.HTTPSHandler(context=ctx))
+    return request.build_opener(NoRedirect(),request.HTTPSHandler(context=network.tls()))
 
 def fetch(req,limit,timeout=14):
     try:
-        with transport().open(req,timeout=timeout) as f:
-            body=f.read(limit+1)
+        if NETWORK=='system':
+            with transport().open(req,timeout=timeout) as f:
+                body=f.read(limit+1)
+        else:
+            body=network.routed_fetch(NETWORK,req,limit,timeout)
         if len(body)>limit: raise Problem('Ответ слишком большой. Сократите период или длительность записи.')
         return body
     except error.HTTPError as e:
         raise Problem('Ошибка HTTP '+str(e.code)+'. Проверьте доступ и наличие записи.') from None
-    except (OSError,ValueError,EOFError):
-        raise Problem('Ошибка сети. Проверьте соединение, TLS и доступ к onlinePBX.') from None
+    except network.NetworkError as exc:
+        raise Problem(str(exc)) from None
+    except (OSError,ValueError,EOFError,http.client.HTTPException) as exc:
+        reason=getattr(exc,'reason',exc)
+        if isinstance(reason,socket.gaierror):raise Problem('DNS не нашёл api2.onlinepbx.ru. Проверьте DNS Exit Node.') from None
+        if isinstance(reason,ssl.SSLError):raise Problem('Ошибка TLS. Проверьте системное время и сертификаты.') from None
+        raise Problem('Ошибка сети. Проверьте соединение с onlinePBX и режим сети в Setup.') from None
 
 def checked_link(url):
     if not isinstance(url,str) or len(url)>4096 or any(ord(x)<33 or x=='\\' for x in url):
@@ -185,11 +202,15 @@ def list_calls(start,end,offset=0,limit=25,direction='all',extension='',min_talk
     rows=sorted(data.values(),key=lambda x:(x['start'],x['uuid']))
     return dict(matched=len(rows),malformed=skipped,next_offset=offset+limit if offset+limit<len(rows) else None,calls=rows[offset:offset+limit])
 
+def ensure_model(progress=False):
+    try:
+        whisper_files.ensure(MODEL_NAME,CACHE,ROOT/'models',progress=progress)
+    except whisper_files.ModelError as exc:
+        raise Problem(str(exc)) from None
+
 def checkmodel():
-    if not MODEL_FILE.is_file():raise Problem('Нет модели Whisper. Распакуйте архив целиком.')
-    with MODEL_FILE.open('rb') as f:
-        if hashlib.file_digest(f,'sha256').hexdigest()!=MODEL_SHA:
-            raise Problem('Контрольная сумма Whisper не совпала. Распакуйте исходный архив.')
+    if not whisper_files.valid(MODEL_FILE, MODELS[MODEL_NAME][1], MODEL_SHA):
+        raise Problem('Модель отсутствует или повреждена. Повторите Setup.')
 
 @functools.cache
 def model():
@@ -258,7 +279,10 @@ def worker(name,backend):
     with os.fdopen(fd,'wb') as wire:wire.write(json.dumps(result,ensure_ascii=False).encode())
 
 def recognize(d,uid):
-    try:return local_audio(client(d).audio(uid))
+    try:
+        if not MODEL_FILE.is_file():
+            ensure_model()
+        return local_audio(client(d).audio(uid))
     except Problem as e:return {'error':str(e)}
     except Exception:return {'error':'Не удалось распознать запись. Запустите локальную проверку.'}
 
@@ -292,7 +316,7 @@ def transcripts(uuids,offset=0,wait_seconds=15):
 def status():
     try:d=domain()
     except Problem:d=None
-    return dict(version=VERSION,domain=d,configured=bool(d),model=MODEL_FILE.name,model_present=MODEL_FILE.is_file(),
+    return dict(version=VERSION,network=NETWORK,domain=d,configured=bool(d),model=MODEL_FILE.name,model_present=MODEL_FILE.is_file(),
                 local_time=dt.datetime.now().astimezone().isoformat(timespec='seconds'),default_prompt=prompt(),
                 notice='Настройки не подтверждают доступ к АТС. Для проверки запросите историю.')
 
@@ -389,12 +413,30 @@ def register():
     print(*definition['args'],sep='\n')
     print('Файл настроек:',PLUGIN/'.mcp.json')
 
+def configure_network():
+    global NETWORK
+    modes={'1':'system','3':'local'}
+    if os.name=='nt':
+        modes['2']='direct'
+        print('Только для onlinePBX: 1 — системная сеть, 2 — напрямую через Wi-Fi/Ethernet, 3 — локальный туннель.')
+    else:
+        print('Только для onlinePBX: 1 — системная сеть, 3 — локальный туннель.')
+    value=input('Сеть ['+NETWORK+']: ').strip()
+    if value and value not in modes:
+        raise Problem('Выберите доступный номер режима сети.')
+    NETWORK=modes.get(value,NETWORK)
+    if NETWORK!='system':
+        if NETWORK=='local':print('Нужен готовый туннель 127.0.0.1:18443 → api2.onlinepbx.ru:443.')
+        print('Проверяем TLS для api2.onlinepbx.ru без ключа…',flush=True)
+        try:network.probe(NETWORK)
+        except network.NetworkError as exc:raise Problem(str(exc)) from None
+        print('HTTPS доступен. Проверка прав АТС выполняется отдельно.')
+
 def setup():
     if not sys.stdin.isatty():raise Problem('Для безопасного ввода ключа откройте Setup в терминале.')
     print('\nonlinePBX · локальная транскрибация Whisper · '+VERSION)
     print('Аудио распознаётся здесь. При запросе в ChatGPT передаются текст и служебные данные.')
     print('API-ключ вводится только в этом окне. Плагин хранит его в системном хранилище.')
-    checkmodel()
     try:old=domain()
     except Problem:old=''
     print('Домен должен выглядеть как company.onpbx.ru. Enter без домена пропускает подключение.')
@@ -403,20 +445,22 @@ def setup():
     s=input('Модель: 1 — Large V3 Turbo, 2 — Small ['+MODEL_NAME+']: ').strip()
     if s not in ('','1','2'): raise Problem('Введите 1 или 2.')
     choose({'1':'turbo','2':'small','':MODEL_NAME}[s])
-    checkmodel()
+    if d:
+        configure_network()
+    ensure_model(progress=True)
     if d:
         with warnings.catch_warnings():
             warnings.simplefilter('error',getpass.GetPassWarning)
             k=getpass.getpass('API-ключ (скрыт, Enter — использовать сохранённый): ').strip()
         if k and (not k.isascii() or not k.isprintable() or len(k)>500):raise Problem('Проверьте формат API-ключа.')
-        if k or d!=old:
+        if k or d!=old or NETWORK!=saved_network():
             test=PBX(d)
             test.auth(k or secret(d))
             if k:vault().set_password(SERVICE,d,k)
             print('Авторизация onlinePBX прошла успешно.')
         else:
             print('Сохранённый ключ оставлен без изменений.')
-    writejson(CONFIG,{'domain':d,'model':MODEL_NAME})
+    writejson(CONFIG,{'domain':d,'model':MODEL_NAME,'network':NETWORK})
     print('Модель:',MODEL_NAME,'· Инструкции ChatGPT:',ROOT/'prompt.txt')
     if input('Добавить локальный плагин через Codex CLI? [1 — да, Enter — только подготовить файлы] ').strip()=='1':
         register()
@@ -438,6 +482,7 @@ def local_compare():
     if len(data)>MAX_AUDIO:raise Problem('Файл больше 48 МиБ.')
     for name in MODELS:
         choose(name)
+        ensure_model(progress=True)
         print('\nРаспознавание:',MODEL_FILE.name,flush=True)
         t=time.monotonic()
         result=local_audio(data)

@@ -65,3 +65,14 @@ class PublishTests(unittest.TestCase):
             gh.api.return_value = dict(draft=False,assets=assets[:-1])
             with self.assertRaises(pub.Stop):
                 pub.check_release(gh,self.full,'v1.0.0','fake')
+
+    def test_bound_public_destination(self):
+        info=dict(full_name='pddiv/onlinepbx-whisper',id=1516732184)
+        self.file.write_text(json.dumps(info))
+        gh=Mock()
+        gh.api.return_value=dict(info,private=False,permissions={'push': True})
+        with patch('builtins.print'):
+            self.assertEqual(pub.ensure_repo(gh,'pddiv'), info['full_name'])
+        gh.api.return_value['permissions']['push']=False
+        with self.assertRaises(pub.Stop):
+            pub.ensure_repo(gh,'pddiv')

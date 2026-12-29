@@ -1,4 +1,4 @@
-"""Publish a clean, tagged checkout to a new private repository on github.com."""
+"""Publish a clean, tagged checkout to a new private or previously bound repository on github.com."""
 import base64
 import getpass
 import json
@@ -89,7 +89,8 @@ def preflight():
 
 def ensure_repo(gh, login):
     full = login+'/'+NAME
-    if BINDING.exists():
+    bound = BINDING.exists()
+    if bound:
         saved = json.loads(BINDING.read_text(encoding='utf-8'))
         if saved['full_name'] != full:
             raise Stop('Ранее выбран другой аккаунт. Ничего не изменено.')
@@ -104,6 +105,11 @@ def ensure_repo(gh, login):
         if info['private'] is True and info['full_name']==full:
             with BINDING.open('x',encoding='utf-8') as f:
                 json.dump({'id':info['id'],'full_name':full},f)
+    if (bound and info.get('private') is False and info.get('full_name')=='pddiv/onlinepbx-whisper'
+        and full==info['full_name'] and info.get('id')==1516732184 and not info.get('archived')
+        and info.get('permissions',{}).get('push')):
+        print('Публикация в открытый репозиторий https://github.com/'+full,flush=True)
+        return full
     if info['private'] is not True or info['full_name']!=full:
         raise Stop('Ожидался приватный репозиторий в личном аккаунте. Загрузка остановлена.')
     return full
@@ -146,7 +152,7 @@ def main():
     if not sys.stdin.isatty():
         raise Stop('Запустите файл в локальном Терминале.')
     tag, sha = preflight()
-    print('Приватный репозиторий GitHub · '+NAME+' · '+tag)
+    print('Репозиторий GitHub · '+NAME+' · '+tag)
     token=os.environ.pop('GITHUB_TOKEN','')
     if not token:
         with warnings.catch_warnings():
@@ -163,6 +169,8 @@ def main():
     if has_origin and (git('remote','get-url','--push','--all','origin')!=remote or git('remote','get-url','origin')!=remote):
         raise Stop('Уже настроен другой origin. Ничего не изменено.')
     print('Аккаунт GitHub:', login, '· ветка main · коммит',sha[:10])
+    if BINDING.exists():
+        print('Цель:', remote, '· для открытого репозитория код и сборки будут видны всем.')
     if input('Enter — продолжить, любой текст — отменить: ').strip():
         raise Stop('Отменено.')
     full=ensure_repo(gh,login)

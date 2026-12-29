@@ -1,5 +1,6 @@
 """Use the unpacked Python and wheels, without accessing an account or real calls."""
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,8 +13,25 @@ import numpy
 
 assert pbx.vault().priority > 0
 pbx.transport()
-for name in pbx.MODELS:
+if sys.platform == 'win32':
+    import socket
+    import struct
+    # Exercise the native Windows socket option without contacting the PBX.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_UNICAST_IF', 31), struct.pack('!I', 1))
+        s.bind(('127.0.0.1', 0))
+    print('Windows IPv4 interface binding OK')
+assert not list(root.rglob('*.bin'))
+for name,(filename,size,digest) in pbx.MODELS.items():
     pbx.choose(name)
+    assert not pbx.MODEL_FILE.exists()
+    local = Path(sys.argv[2]) / filename
+    if local.is_file():
+        (root/'models').mkdir(exist_ok=True)
+        shutil.copyfile(local, root/'models'/filename)
+    pbx.ensure_model(progress=True)
+    pbx.checkmodel()
+    pbx.ensure_model()
     pbx.model.cache_clear()
     pbx.model()
     print('Loaded', name)

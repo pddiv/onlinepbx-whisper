@@ -23,7 +23,6 @@ VERSION = META['VERSION']
 if not re.fullmatch(r'\d+\.\d+\.\d+', VERSION):
     raise ValueError('Expected MAJOR.MINOR.PATCH')
 SOURCE = 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/'
-MODEL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/'
 TARGETS = {
     'mac': ('macOS-arm64', 'aarch64-apple-darwin',
             '608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255'),
@@ -49,8 +48,8 @@ def download(cache, filename, url, expected):
     tmp = path.with_suffix('.partial')
     print('Fetching', filename, flush=True)
     subprocess.run(['curl', '--disable', '--proto', '=https', '--proto-redir', '=https',
-                    '--fail', '--location', '--silent', '--show-error', '--retry', '4',
-                    '--connect-timeout', '30', '--max-time', '600', '--output', str(tmp), url],
+                    '--fail', '--location', '--silent', '--show-error', '--retry', '4', '--retry-all-errors',
+                    '--connect-timeout', '30', '--max-time', '1200', '--output', str(tmp), url],
                    check=True)
     if sha(tmp) != expected:
         raise ValueError('SHA-256 mismatch for ' + filename)
@@ -109,13 +108,12 @@ def package(target, cache, dest):
     wheels = []
     for item in WHEELS:
         filename = item['file']
-        windows = 'win_amd64' in filename or filename.startswith(('colorama-', 'pywin32_ctypes-'))
-        if (target == 'mac' and windows) or (target == 'win' and 'macosx' in filename):
+        if target not in item['targets']:
             continue
         source = download(cache / 'wheels', filename, item['url'], item['sha256'])
         unpack_wheel(source, stage / 'deps')
         wheels.append(filename)
-    if len(wheels) != (17 if target == 'mac' else 19):
+    if len(wheels) != (33 if target == 'mac' else 35):
         raise ValueError('Check wheel lock')
     for file in ('onlinepbx.py', 'pbx_network.py', 'whisper_files.py', 'SKILL.md', 'prompt.txt'):
         shutil.copyfile(ROOT / 'plugin' / file, stage / file)
@@ -126,7 +124,8 @@ def package(target, cache, dest):
         (stage / filename).chmod(0o755)
     shutil.copyfile(ROOT / 'docs/SETUP.md', stage / 'README.md')
     shutil.copytree(ROOT / 'licenses', stage / 'licenses')
-    (stage / 'licenses/NOTICE.txt').write_text('\n'.join([runtime, MODEL, *wheels])+'\n', encoding='utf-8')
+    (stage / 'licenses/NOTICE.txt').write_text('\n'.join([runtime, 'Models and hashes: whisper_files.py', *wheels])+'\n', encoding='utf-8')
+    (stage / 'licenses/LICENSE-Silero.txt').write_text('MIT License\n\nCopyright (c) 2020-present Silero Team\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the "Software"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.', encoding='utf-8')
     return stage
 
 

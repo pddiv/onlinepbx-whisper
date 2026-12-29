@@ -7,12 +7,32 @@ from pathlib import Path
 root = Path(sys.argv[1])
 sys.path.insert(0, str(root))
 import onlinepbx as pbx
+import installer_core as setup
+import tempfile
+assert setup.installed(root)==pbx.VERSION
+subprocess.run([str(root/setup.LAUNCHER),'--self-test'],cwd=root,timeout=55,check=True)
+setup.probe_tools(root)
+with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
+    old=Path(scratch)/'PBX office'
+    (old/setup.PYTHON).parent.mkdir(parents=True)
+    (old/setup.PYTHON).touch()
+    (old/'SKILL.md').touch()
+    (old/'prompt.txt').write_text('Правила отдела',encoding='utf-8')
+    (old/'onlinepbx.py').write_text("VERSION = '1.2.0'\n# OnlinePBXLocal onlinepbx-local-v1")
+    backup=setup.install(old,lambda *args:None)
+    assert setup.installed(old)==pbx.VERSION and setup.installed(backup)=='1.2.0'
+    assert (old/'prompt.txt').read_text('utf-8')=='Правила отдела'
+    assert setup.destination()==old.resolve()
+    setup.probe_tools(old)
+print('Graphical Setup, upgrade over previous version and MCP tools OK')
 import miniaudio
 import numpy
 
 assert pbx.vault().priority > 0
 pbx.transport()
 if sys.platform == 'win32':
+    setup.start_menu(root,root.parent)
+    assert (root.parent/'onlinePBX.lnk').is_file()
     import socket
     import struct
     # Exercise the native Windows socket option without contacting the PBX.

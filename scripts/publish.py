@@ -119,8 +119,10 @@ def check_release(gh,full,tag,sha):
     url = 'https://github.com/'+full
     print('Сборка:',url+'/actions')
     print('Страница версии:',url+'/releases/tag/'+tag)
+    platforms=['macOS-arm64','Windows-x64']
+    if tag=='v1.3.0':platforms=['Windows-x64']
     expected = {'onlinePBX-'+platform+'-'+tag[1:]+suffix
-                for platform in ['macOS-arm64','Windows-x64'] for suffix in ['.zip','.zip.sha256']}
+                for platform in platforms for suffix in ['.zip','.zip.sha256']}
     path = '/repos/'+full
     previous=''
     for _ in range(90):
@@ -128,7 +130,7 @@ def check_release(gh,full,tag,sha):
         if release and not release['draft']:
             available={a['name'] for a in release['assets'] if a['state']=='uploaded' and a['size']>0}
             if expected <= available:
-                print('Готово. Оба архива и контрольные суммы опубликованы.')
+                print('Готово. Файлы выпуска и контрольные суммы опубликованы.')
                 print(url+'/releases/latest')
                 return
             raise Stop('Неполный набор файлов релиза. Проверьте страницу версии.')

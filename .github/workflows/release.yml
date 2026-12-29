@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release from main (e.g. v1.2.0). Leave empty to run tests only.'
+        description: 'Release from main (e.g. v1.3.0). Leave empty to run tests only.'
         type: string
         required: false
 
@@ -40,6 +40,9 @@ jobs:
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '')
     needs: test
+    outputs:
+      matrix: ${{ steps.platforms.outputs.matrix }}
+      packages: ${{ steps.platforms.outputs.packages }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -59,6 +62,19 @@ jobs:
           else
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA"
           fi
+      - name: Select release platforms
+        id: platforms
+        run: |
+          python3 - <<'PY'
+          import os, json
+          from scripts.build import RELEASE_TARGETS, TARGETS
+          runners = {'mac': ('macos-26','python3'), 'win': ('windows-2022','python')}
+          assert RELEASE_TARGETS
+          jobs = [dict(os=runners[x][0],target=x,python=runners[x][1]) for x in RELEASE_TARGETS]
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              print('matrix='+json.dumps({'include':jobs}),file=out)
+              print('packages='+' '.join(TARGETS[x][0] for x in RELEASE_TARGETS),file=out)
+          PY
       - name: Prepare shared speech models
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,7 +90,7 @@ jobs:
           else
             gh release create "$RELEASE_TAG" --verify-tag --draft \
               --title "onlinePBX $RELEASE_TAG" \
-              --notes "Распакуйте ZIP для своей ОС. Запустите Setup.command на Mac или Setup.cmd в Windows. Setup загрузит выбранную модель из GitHub один раз. Для русских звонков выберите GigaAM Multilingual v2 (804 МБ), для повторной проверки доступна Faster-whisper Large V3 (3,09 ГБ). Фильтр речи Silero VAD включён. На Mac требуется macOS 14+ и Apple Silicon. Старые модели Q5 несовместимы. На Windows режим сети 2 проверит прямое подключение к onlinePBX. [Инструкция](https://github.com/$GH_REPO/blob/$RELEASE_TAG/docs/SETUP.md)"
+              --notes "Windows x64. Распакуйте архив в отдельную папку и откройте Setup.exe. При обновлении выберите «Найти в Codex» или укажите прежнюю папку. Проверка обновлений запускается по кнопке. [Инструкция](https://github.com/$GH_REPO/blob/$RELEASE_TAG/docs/SETUP.md) · [Версия для Mac](https://github.com/$GH_REPO/releases/tag/v1.2.0)"
           fi
 
   build:
@@ -83,14 +99,7 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: mac
-            python: python3
-          - os: windows-2022
-            target: win
-            python: python
+      matrix: ${{ fromJSON(needs.draft.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     defaults:
@@ -111,20 +120,20 @@ jobs:
           gh release upload "$RELEASE_TAG" dist/*.zip dist/*.zip.sha256 --clobber
 
   publish:
-    needs: build
+    needs: [draft, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - name: Verify both downloads before publishing
+      - name: Verify release downloads before publishing
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
           gh release download "$RELEASE_TAG" --pattern '*.zip*'
-          for platform in macOS-arm64 Windows-x64; do
+          for platform in ${{ needs.draft.outputs.packages }}; do
             file="onlinePBX-$platform-${RELEASE_TAG#v}.zip"
             test -s "$file"
             test "$(sha256sum "$file")" = "$(cat "$file.sha256")"

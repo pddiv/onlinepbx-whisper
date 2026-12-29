@@ -10,6 +10,10 @@ import subprocess
 import tarfile
 import tempfile
 import zipfile
+if __package__:
+    from . import launcher
+else:
+    import launcher
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +33,7 @@ TARGETS = {
     'win': ('Windows-x64', 'x86_64-pc-windows-msvc',
             '51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da'),
 }
+RELEASE_TARGETS = ('win',)
 WHEELS = json.loads((ROOT / 'scripts/wheels.json').read_text('utf-8'))
 
 
@@ -115,7 +120,7 @@ def package(target, cache, dest):
         wheels.append(filename)
     if len(wheels) != (33 if target == 'mac' else 35):
         raise ValueError('Check wheel lock')
-    for file in ('onlinepbx.py', 'pbx_network.py', 'whisper_files.py', 'SKILL.md', 'prompt.txt'):
+    for file in ('onlinepbx.py', 'pbx_network.py', 'whisper_files.py', 'installer.py', 'installer_core.py', 'SKILL.md', 'prompt.txt'):
         shutil.copyfile(ROOT / 'plugin' / file, stage / file)
     for action in ('Setup', 'Compare'):
         filename = action + ('.command' if target == 'mac' else '.cmd')
@@ -126,6 +131,7 @@ def package(target, cache, dest):
     shutil.copytree(ROOT / 'licenses', stage / 'licenses')
     (stage / 'licenses/NOTICE.txt').write_text('\n'.join([runtime, 'Models and hashes: whisper_files.py', *wheels])+'\n', encoding='utf-8')
     (stage / 'licenses/LICENSE-Silero.txt').write_text('MIT License\n\nCopyright (c) 2020-present Silero Team\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the "Software"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.', encoding='utf-8')
+    launcher.create(target, stage, VERSION)
     return stage
 
 
@@ -149,6 +155,8 @@ def build(args):
                 root = check / stage.name
                 python = root / ('python/bin/python3.12' if args.target == 'mac' else 'python/python.exe')
                 python.chmod(0o755)
+                if args.target=='mac':
+                    (root/'Setup.app/Contents/MacOS/Setup').chmod(0o755)
                 subprocess.run([str(python), '-I', '-B', '-X', 'utf8', str(ROOT / 'tests/smoke.py'),
                                 str(root), str(args.cache.resolve())], check=True, cwd=root, timeout=900,
                                env={**os.environ, 'HOME':str(check), 'LOCALAPPDATA':str(check)})

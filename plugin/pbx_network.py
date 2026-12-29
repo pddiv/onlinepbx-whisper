@@ -43,7 +43,7 @@ def physical_adapter(_minute):
     """
     try:
         raw = subprocess.check_output([str(ps), '-NoProfile', '-NonInteractive', '-Command', query],
-                                      stderr=subprocess.DEVNULL, timeout=12)
+                                      stderr=subprocess.DEVNULL, timeout=12, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         info = json.loads(raw)
         index = int(info['idx'])
         addr = ipaddress.IPv4Address(info['ip'])

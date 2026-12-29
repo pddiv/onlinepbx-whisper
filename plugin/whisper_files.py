@@ -86,11 +86,14 @@ def open_release(filename):
     return opener.open(RELEASE + filename, timeout=60)
 
 
-def ensure(name, cache, legacy, *, progress=False):
+def ensure(name, cache, legacy, *, progress=False, notify=None):
     directory = cache / name
+    total = sum(row[1] for row in MODELS[name])
+    completed = 0
     for filename, size, digest in MODELS[name]:
         target = directory / filename
         if valid(target, size, digest):
+            completed += size
             continue
         tmp = None
         try:
@@ -115,6 +118,8 @@ def ensure(name, cache, legacy, *, progress=False):
                                         raise OSError('short read')
                                     out.write(chunk)
                                     left -= len(chunk)
+                                    if notify:
+                                        notify(100 * (completed + out.tell()) / total)
                                     if progress and size > 10000000 and out.tell() * 100 >= mark * size:
                                         print(f'{mark}%', end=' ' if mark < 100 else '\n', flush=True, file=sys.stderr)
                                         mark += 10
@@ -127,6 +132,7 @@ def ensure(name, cache, legacy, *, progress=False):
             if not valid(tmp, size, digest):
                 raise ModelError('Не совпадает размер или SHA-256 файла ' + filename + '. Повторите Setup.')
             os.replace(tmp, target)
+            completed += size
         except (OSError, ValueError, http.client.HTTPException):
             raise ModelError('Не удалось сохранить ' + filename + '. Проверьте место на диске и доступ к GitHub. '
                              'Для ручной установки см. README.') from None

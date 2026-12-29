@@ -44,7 +44,7 @@ def choose(name):
 
 choose(selection())
 MAX_AUDIO = 48*1024**2
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 class Problem(Exception): pass
 
 def domain_name(s):
@@ -433,7 +433,7 @@ def register():
         if path.is_file():exe=str(path)
     if exe:
         for args in (['plugin','marketplace','add',str(MARKET)],['plugin','add','onlinepbx@pbx-local']):
-            status=subprocess.run([exe,*args],cwd=ROOT,check=False)
+            status=subprocess.run([exe,*args],cwd=ROOT,check=False,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             if status.returncode:break
         else:
             print('Плагин добавлен. Перезапустите ChatGPT Desktop и откройте новый локальный чат.')
